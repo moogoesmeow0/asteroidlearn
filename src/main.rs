@@ -530,6 +530,7 @@ fn reset_if_finished(mut state: ResMut<SimulationState>) {
 #[derive(Resource)]
 struct Sprites {
     pub ship_sprite: Handle<Image>,
+    pub verity: Handle<Image>,
     pub thrust: Handle<Mesh>,
 }
 
@@ -538,6 +539,7 @@ fn load_sprites(
     mut sprites: ResMut<Sprites>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    sprites.verity = asset_server.load("verity.png");
     sprites.ship_sprite = asset_server.load("ship.png");
     sprites.thrust = meshes.add(Triangle2d::new(
         (-10.0, 0.0).into(),
@@ -571,10 +573,14 @@ fn setup_scene(
     });
 
     commands.spawn_scene(bsn! {
-        Mesh2d(asset_value(Circle::new(30.0 * DISPLAY_SCALE)))
-        MeshMaterial2d<ColorMaterial>(
-            asset_value(Color::srgb(1.0, 1.0, 0.0))
-        )
+        Sprite {
+            image: { sprites.verity.clone() },
+            custom_size: { Some(Vec2::new(30.0 * DISPLAY_SCALE, 30.0 * DISPLAY_SCALE)) }
+        }
+        // Mesh2d(asset_value(Circle::new(30.0 * DISPLAY_SCALE)))
+        // MeshMaterial2d<ColorMaterial>(
+        //     asset_value(Color::srgb(1.0, 1.0, 0.0))
+        // )
         Transform::from_xyz(0.0, 0.0, TARGET_Z)
         Target
     });
@@ -614,6 +620,7 @@ fn run_play(model: Actor, device: Device) {
         .insert_resource(Time::<Fixed>::from_hz(60.0))
         .insert_resource(Sprites {
             ship_sprite: Handle::default(),
+            verity: Handle::default(),
             thrust: Handle::default(),
         })
         .add_plugins(RLPlugin)
