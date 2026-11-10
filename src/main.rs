@@ -20,6 +20,8 @@ const Y_LIMIT: f32 = 400.0;
 const VELOCITY_SCALE: f32 = 5.0;
 const POLICY_DELAY: usize = 2;
 
+const HIT_RADIUS: f32 = 30.0;
+
 const DIAGONAL_DISTANCE: f32 = 640.3124237; //(square(X_LIMIT) + square(Y_LIMIT)).sqrt();
 
 const DISPLAY_SCALE: f32 = 2.0;
@@ -35,9 +37,7 @@ struct WorldState {
     velocity: Vec2,
     angle: f32,
     target: Vec2,
-    hit: bool,
     thrust: f32,
-    steps_since_last_target: usize,
     steps: usize,
 }
 
@@ -48,15 +48,17 @@ impl WorldState {
             velocity: (0.0, 0.0).into(),
             angle,
             target: initial_target.into(),
-            hit: false,
             thrust: 0.0,
-            steps_since_last_target: 0,
             steps: 0,
         }
     }
 
     fn is_terminal(&self) -> bool {
-        self.pos.x < 0.0 || self.pos.x > X_LIMIT || self.pos.y < 0.0 || self.pos.y > Y_LIMIT
+        self.pos.x < 0.0
+            || self.pos.x > X_LIMIT
+            || self.pos.y < 0.0
+            || self.pos.y > Y_LIMIT
+            || self.pos.distance(self.target) < HIT_RADIUS
     }
 }
 
@@ -77,9 +79,9 @@ fn advance(mut state: ResMut<SimulationState>, action: Res<PendingAction>) {
     const GRAVITY: f32 = 0.05;
     const THRUST_MAGNITUDE: f32 = 0.1;
     const TURN_RATE: f32 = (TAU * (1.0 / 80.0)) as f32;
-    const HIT_RADIUS: f32 = 30.0;
+    const VERITY_SPEED: f32 = 1.5;
 
-    let mut rng = rand::rng();
+    // let mut rng = rand::rng();
 
     let cos = state.0.angle.cos();
     let sin = state.0.angle.sin();
@@ -94,18 +96,8 @@ fn advance(mut state: ResMut<SimulationState>, action: Res<PendingAction>) {
     state.0.angle += TURN_RATE * turn;
     state.0.pos = state.0.pos + state.0.velocity;
 
-    if state.0.pos.distance(state.0.target) < HIT_RADIUS {
-        state.0.target = (
-            rng.random_range(0.0..X_LIMIT),
-            rng.random_range(0.0..Y_LIMIT),
-        )
-            .into();
-        state.0.hit = true;
-        state.0.steps_since_last_target = 0;
-    } else {
-        state.0.hit = false;
-        state.0.steps_since_last_target += 1;
-    }
+    state.0.target =
+        state.0.target + VERITY_SPEED * (state.0.pos - state.0.target).normalize_or_zero();
 
     state.0.thrust = thrust;
     state.0.steps += 1;
@@ -176,22 +168,19 @@ impl Environment for WorldEnv {
         let _ = self.app.world_mut().run_schedule(FixedUpdate);
         let raw = self.app.world().resource::<SimulationState>().0;
         let done = raw.is_terminal();
-        let to_target = Vec2::from(raw.target) - Vec2::from(raw.pos);
+        let to_target = raw.target - raw.pos;
         let heading = raw.angle + PI / 2.0;
         let err = (to_target.to_angle() - heading + PI).rem_euclid(2.0 * PI) - PI;
         let _angle_penalty = err.abs() / PI;
-        let closing_speed = Vec2::from(raw.velocity).dot(to_target.normalize_or_zero());
+        let closing_speed =
+            Vec2::from(raw.velocity).dot(to_target.normalize_or_zero()) / VELOCITY_SCALE;
 
-        let mut reward = if done {
+        let reward = if done {
             -50.0
         } else {
-            -(raw.pos.distance(raw.target) / DIAGONAL_DISTANCE) + closing_speed
-                - 0.01 * raw.steps_since_last_target as f32
+            1.0 + 0.1 * (raw.pos.distance(raw.target) / DIAGONAL_DISTANCE).min(1.0)
+                - 0.05 * closing_speed.clamp(-1.0, 1.0)
         } as f64;
-
-        if raw.hit {
-            reward += 50.0
-        }
 
         StepResult {
             next_state: Self::observation(raw),
@@ -384,7 +373,7 @@ fn train_episode(
             next_state: result.next_state,
             done: result.done,
         });
-        if replay.len() > 500_000 {
+        if replay.len() > 5_000_000 {
             if steps % 1000 == 0 {
                 println!("replay queue is full");
             }
