@@ -17,8 +17,9 @@ const SOFT_UPDATE_TAU: f32 = 0.01;
 const EVAL_EPISODES: usize = 10;
 const X_LIMIT: f32 = 500.0;
 const Y_LIMIT: f32 = 400.0;
-const VELOCITY_SCALE: f32 = 5.0;
 const POLICY_DELAY: usize = 2;
+const POLICY_NOISE: f32 = 0.2;
+const NOISE_CLIP: f32 = 0.5;
 
 const HIT_RADIUS: f32 = 30.0;
 
@@ -31,42 +32,15 @@ const VERITY_Z: f32 = 1.0;
 
 // Shared sim =============================================
 
-#[derive(Clone, Copy, Debug)]
-struct WorldState {
-    pos: Vec2,
-    velocity: Vec2,
-    angle: f32,
-    verity: Vec2,
-    thrust: f32,
-    steps: usize,
+fn is_terminal(pos: Vec2, verity: Vec2) -> bool {
+    pos.x.abs() > X_LIMIT / 2.0 || pos.y.abs() > Y_LIMIT / 2.0 || pos.distance(verity) < HIT_RADIUS
 }
-
-impl WorldState {
-    fn start(start_pos: (f32, f32), initial_target: (f32, f32), angle: f32) -> Self {
-        Self {
-            pos: start_pos.into(),
-            velocity: (0.0, 0.0).into(),
-            angle,
-            verity: initial_target.into(),
-            thrust: 0.0,
-            steps: 0,
-        }
-    }
-
-    fn is_terminal(&self) -> bool {
-        self.pos.x < 0.0
-            || self.pos.x > X_LIMIT
-            || self.pos.y < 0.0
-            || self.pos.y > Y_LIMIT
-            || self.pos.distance(self.verity) < HIT_RADIUS
-    }
-}
-
-#[derive(Resource)]
-struct SimulationState(WorldState);
 
 #[derive(Resource)]
 struct PendingAction([f32; ACTIONS]);
+
+#[derive(Resource)]
+struct Steps(usize);
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 enum SimSet {
@@ -75,45 +49,53 @@ enum SimSet {
     Judge,
 }
 
-fn advance(mut state: ResMut<SimulationState>, action: Res<PendingAction>) {
-    const GRAVITY: f32 = 0.00;
+#[derive(Event)]
+struct Reset;
+
+fn advance(
+    action: Res<PendingAction>,
+    mut steps: ResMut<Steps>,
+    mut pos: Single<&mut Transform, (With<Ship>, Without<Verity>)>,
+    mut velocity: Single<&mut Velocity, With<Ship>>,
+    mut verity: Single<&mut Transform, (With<Verity>, Without<Ship>)>,
+) {
+    // const GRAVITY: f32 = 0.00;
     const THRUST_MAGNITUDE: f32 = 0.1;
     const TURN_RATE: f32 = (TAU * (1.0 / 80.0)) as f32;
     const VERITY_SPEED: f32 = 1.5;
 
     // let mut rng = rand::rng();
 
-    let cos = state.0.angle.cos();
-    let sin = state.0.angle.sin();
+    let cos = pos.rotation.to_scaled_axis().z.cos();
+    let sin = pos.rotation.to_scaled_axis().z.sin();
 
     let thrust = ((action.0[0] + 1.0) / 2.0).clamp(0.0, 1.0);
     let turn = action.0[1].clamp(-1.0, 1.0);
 
-    state.0.velocity.x += -sin * thrust * THRUST_MAGNITUDE;
-    state.0.velocity.y += cos * thrust * THRUST_MAGNITUDE - GRAVITY;
-    state.0.velocity = (0.99 * Vec2::from(state.0.velocity)).into();
+    velocity.0.x += -sin * thrust * THRUST_MAGNITUDE;
+    velocity.0.y += cos * thrust * THRUST_MAGNITUDE;
+    velocity.0 *= 0.99;
 
-    state.0.angle += TURN_RATE * turn;
-    state.0.pos = state.0.pos + state.0.velocity;
+    pos.rotate_local_z(TURN_RATE * turn);
+    pos.translation = pos.translation + velocity.0.extend(0.0);
 
-    state.0.verity =
-        state.0.verity + VERITY_SPEED * (state.0.pos - state.0.verity).normalize_or_zero();
+    verity.translation = verity.translation
+        + VERITY_SPEED * (pos.translation - verity.translation).normalize_or_zero();
 
-    state.0.thrust = thrust;
-    state.0.steps += 1;
+    steps.0 += 1;
 }
 
 struct RLPlugin;
 
 impl Plugin for RLPlugin {
     fn build(&self, app: &mut App) {
-        let mut rng = rand::rng();
-        app.insert_resource(SimulationState(random_start(&mut rng)))
-            .insert_resource(PendingAction([0.0; 2]))
+        app.insert_resource(PendingAction([0.0; 2]))
+            .insert_resource(Steps(0))
             .configure_sets(
                 FixedUpdate,
                 (SimSet::Decide, SimSet::Physics, SimSet::Judge).chain(),
             )
+            .add_observer(reset_world)
             .add_systems(FixedUpdate, advance.in_set(SimSet::Physics));
     }
 }
@@ -122,33 +104,29 @@ impl Plugin for RLPlugin {
 
 struct WorldEnv {
     app: App,
-    rand: ThreadRng,
+    ship: Entity,
+    verity: Entity,
 }
 
 impl WorldEnv {
     fn new() -> Self {
         let mut app = App::new();
         app.add_plugins(RLPlugin);
-        Self {
-            app,
-            rand: rand::rng(),
-        }
+        let ship = app
+            .world_mut()
+            .spawn((Ship, Transform::default(), Velocity(Vec2::default())))
+            .id();
+        let verity = app.world_mut().spawn((Verity, Transform::default())).id();
+        Self { app, ship, verity }
     }
 
-    fn observation(state: WorldState) -> [f32; STATE_SIZE] {
-        [
-            (state.pos.x * 2.0 / X_LIMIT) - 1.0,
-            (state.pos.y * 2.0 / Y_LIMIT) - 1.0,
-            state.velocity.x / VELOCITY_SCALE,
-            state.velocity.y / VELOCITY_SCALE,
-            state.angle.cos(),
-            state.angle.sin(),
-            (state.verity.x * 2.0 / X_LIMIT) - 1.0,
-            (state.verity.y * 2.0 / Y_LIMIT) - 1.0,
-            (state.verity.x - state.pos.x) / X_LIMIT,
-            (state.verity.y - state.pos.y) / Y_LIMIT,
-            state.verity.distance(state.pos) / DIAGONAL_DISTANCE,
-        ]
+    fn read(&self) -> (Transform, Transform, Vec2, usize) {
+        let world = self.app.world();
+        let pos = *world.get::<Transform>(self.ship).unwrap();
+        let verity = *world.get::<Transform>(self.verity).unwrap();
+        let velocity = world.get::<Velocity>(self.ship).unwrap().0;
+        let steps = world.resource::<Steps>().0;
+        (pos, verity, velocity, steps)
     }
 }
 
@@ -159,54 +137,86 @@ impl Environment for WorldEnv {
     const MAX_STEPS: usize = MAX_STEPS;
 
     fn state(&self) -> Self::State {
-        Self::observation(self.app.world().resource::<SimulationState>().0)
+        let (pos, verity, velocity, _) = self.read();
+        observation(pos, verity, velocity)
     }
 
     fn step(&mut self, action: Self::Action) -> StepResult<Self::State> {
-        self.app.world_mut().resource_mut::<PendingAction>().0 = action;
+        let world = self.app.world_mut();
+        world.resource_mut::<PendingAction>().0 = action;
+        let _ = world.run_schedule(FixedUpdate);
 
-        let _ = self.app.world_mut().run_schedule(FixedUpdate);
-        let raw = self.app.world().resource::<SimulationState>().0;
-        let done = raw.is_terminal();
-        let to_verity = raw.verity - raw.pos;
-        let heading = raw.angle + PI / 2.0;
+        let (pos, verity, velocity, steps) = self.read();
+
+        let done = is_terminal(pos.translation.xy(), verity.translation.xy());
+        let to_verity = verity.translation.xy() - pos.translation.xy();
+        let angle = pos.rotation.to_scaled_axis().z;
+        let heading = angle + PI / 2.0;
         let err = (to_verity.to_angle() - heading + PI).rem_euclid(2.0 * PI) - PI;
         let _angle_penalty = err.abs() / PI;
-        let closing_speed =
-            Vec2::from(raw.velocity).dot(to_verity.normalize_or_zero()) / VELOCITY_SCALE;
 
         let reward = if done {
             -50.0
         } else {
-            1.0 + 0.1 * (raw.pos.distance(raw.verity) / DIAGONAL_DISTANCE).min(1.0)
-                - 0.05 * closing_speed.clamp(-1.0, 1.0)
+            1.0 + 0.1
+                * (pos.translation.xy().distance(verity.translation.xy()) / DIAGONAL_DISTANCE)
+                    .min(1.0)
         } as f64;
 
         StepResult {
-            next_state: Self::observation(raw),
+            next_state: observation(pos, verity, velocity),
             reward: reward,
             done,
-            truncated: raw.steps >= MAX_STEPS,
+            truncated: steps >= MAX_STEPS,
         }
     }
 
     fn reset(&mut self) {
-        self.app.world_mut().resource_mut::<SimulationState>().0 = random_start(&mut self.rand)
+        self.app.world_mut().trigger(Reset);
     }
 }
 
-fn random_start(rng: &mut ThreadRng) -> WorldState {
-    WorldState::start(
-        (
-            rng.random_range(0.0..X_LIMIT),
-            rng.random_range(0.0..Y_LIMIT),
-        ),
-        (
-            rng.random_range(0.0..X_LIMIT),
-            rng.random_range(0.0..Y_LIMIT),
-        ),
+fn observation(pos: Transform, verity: Transform, velocity: Vec2) -> [f32; STATE_SIZE] {
+    [
+        (pos.translation.x * 2.0 / X_LIMIT) - 1.0,
+        (pos.translation.y * 2.0 / Y_LIMIT) - 1.0,
+        velocity.x,
+        velocity.y,
+        pos.rotation.to_scaled_axis().z.cos(),
+        pos.rotation.to_scaled_axis().z.sin(),
+        (verity.translation.x * 2.0 / X_LIMIT) - 1.0,
+        (verity.translation.y * 2.0 / Y_LIMIT) - 1.0,
+        (verity.translation.x - pos.translation.x) / X_LIMIT,
+        (verity.translation.y - pos.translation.y) / Y_LIMIT,
+        verity.translation.distance(pos.translation) / DIAGONAL_DISTANCE,
+    ]
+}
+
+fn reset_world(
+    _event: On<Reset>,
+    mut steps: ResMut<Steps>,
+    mut ship: Single<&mut Transform, (With<Ship>, Without<Verity>)>,
+    mut velocity: Single<&mut Velocity, With<Ship>>,
+    mut verity: Single<&mut Transform, (With<Verity>, Without<Ship>)>,
+) {
+    let mut rng = rand::rng();
+    steps.0 = 0;
+
+    ship.translation = Vec3::new(
+        rng.random_range(0.0..X_LIMIT) - 0.5 * X_LIMIT,
+        rng.random_range(0.0..Y_LIMIT) - 0.5 * Y_LIMIT,
         0.0,
-    )
+    );
+    ship.rotation = Quat::default();
+
+    velocity.0 = Vec2::default();
+
+    verity.translation = Vec3::new(
+        rng.random_range(0.0..X_LIMIT) - 0.5 * X_LIMIT,
+        rng.random_range(0.0..Y_LIMIT) - 0.5 * Y_LIMIT,
+        0.0,
+    );
+    verity.rotation = Quat::default();
 }
 
 // model and soft updating ======================================
@@ -216,7 +226,7 @@ fn soft_update_param<const D: usize>(
     online: &Param<Tensor<D>>,
     tau: f32,
 ) -> Param<Tensor<D>> {
-    // θ_target ← τ·θ_online + (1 − τ)·θ_target
+    // theta_target ← tau·theta_online + (1 − tau)·theta_target
     let blended = target.val().detach() * (1.0 - tau) + online.val().detach() * tau;
     Param::initialized(target.id, blended)
 }
@@ -338,9 +348,12 @@ fn train_episode(
     actor: &mut Actor,
     target_actor: &mut Actor,
     critic: &mut Critic,
+    critic2: &mut Critic,
     target_critic: &mut Critic,
+    target_critic2: &mut Critic,
     actor_opt: &mut ModuleOptimizer,
     critic_opt: &mut ModuleOptimizer,
+    critic2_opt: &mut ModuleOptimizer,
     env: &mut WorldEnv,
     replay: &mut VecDeque<Experience>,
     rng: &mut ThreadRng,
@@ -399,10 +412,19 @@ fn train_episode(
                 .collect();
 
             let next_states_t = tensor_states(&next_states, device);
-            let next_a = target_actor.forward(next_states_t.clone()).detach();
+            let noise_data: Vec<f32> = (0..batch_len * ACTIONS)
+                .map(|_| (gaussian_sample(rng) * POLICY_NOISE).clamp(-NOISE_CLIP, NOISE_CLIP))
+                .collect();
+            let noise =
+                Tensor::<2>::from_data(TensorData::new(noise_data, [batch_len, ACTIONS]), device);
 
+            let next_a =
+                (target_actor.forward(next_states_t.clone()).detach() + noise).clamp(-1.0, 1.0);
+
+            let next_input = Tensor::cat(vec![next_states_t, next_a], 1);
             let next_q = target_critic
-                .forward(Tensor::cat(vec![next_states_t, next_a], 1))
+                .forward(next_input.clone())
+                .min_pair(target_critic2.forward(next_input))
                 .detach();
 
             let targets = Tensor::from_data(
@@ -419,11 +441,17 @@ fn train_episode(
             let states_t: Tensor<2> = Tensor::<1>::from_data(states.as_flattened(), device)
                 .reshape([batch_len, STATE_SIZE]);
 
-            let q = critic.forward(Tensor::cat(vec![states_t.clone(), actions_t], 1));
-            let critic_loss = (q - targets).powf_scalar(2.0).mean(); // waow mse
+            let critic_input = Tensor::cat(vec![states_t.clone(), actions_t], 1);
 
+            let q1 = critic.forward(critic_input.clone());
+            let critic_loss = (q1 - targets.clone()).powf_scalar(2.0).mean(); // waow mse
             let critic_grads = GradientsParams::from_grads(critic_loss.backward(), critic);
             *critic = critic_opt.step(1e-3, critic.clone(), critic_grads);
+
+            let q1 = critic2.forward(critic_input);
+            let critic2_loss = (q1 - targets.clone()).powf_scalar(2.0).mean(); // waow mse
+            let critic2_grads = GradientsParams::from_grads(critic2_loss.backward(), critic2);
+            *critic2 = critic2_opt.step(1e-3, critic2.clone(), critic2_grads);
 
             *updates += 1;
 
@@ -436,6 +464,7 @@ fn train_episode(
 
                 *target_actor = target_actor.clone().soft_update(actor, SOFT_UPDATE_TAU);
                 *target_critic = target_critic.clone().soft_update(critic, SOFT_UPDATE_TAU);
+                *target_critic2 = target_critic2.clone().soft_update(critic2, SOFT_UPDATE_TAU);
 
                 actor_validate = actor.valid();
             }
@@ -487,10 +516,10 @@ struct Ship;
 struct Thrust;
 
 #[derive(Component, Clone, Default)]
-struct _Asteroid;
+struct Verity;
 
 #[derive(Component, Clone, Default)]
-struct Verity;
+struct Velocity(Vec2);
 
 struct Policy {
     model: Actor,
@@ -499,11 +528,13 @@ struct Policy {
 
 fn choose_action(
     policy: NonSend<Policy>,
-    state: Res<SimulationState>,
     keyboard_input: Res<ButtonInput<KeyCode>>,
     player_control: Res<PlayerControl>,
     mut commands: Commands,
     mut pending: ResMut<PendingAction>,
+    pos: Single<&Transform, (With<Ship>, Without<Verity>)>,
+    velocity: Single<&Velocity, With<Ship>>,
+    verity: Single<&Transform, (With<Verity>, Without<Ship>)>,
 ) {
     if keyboard_input.pressed(KeyCode::KeyQ) {
         commands.write_message(AppExit::Success);
@@ -525,18 +556,22 @@ fn choose_action(
             },
         ];
     } else {
-        let obs = WorldEnv::observation(state.0);
+        let obs = observation(**pos, **verity, velocity.0);
         let q = policy.model.forward(tensor_states(&[obs], &policy.device));
         let values = q.into_data().try_to_vec::<f32>().unwrap();
         pending.0 = [values[0], values[1]];
     }
 }
 
-fn reset_if_finished(mut state: ResMut<SimulationState>) {
-    if state.0.is_terminal() || state.0.steps >= MAX_STEPS {
-        println!("episode lasted {} steps", state.0.steps);
-        let mut rng = rand::rng();
-        state.0 = random_start(&mut rng);
+fn reset_if_finished(
+    pos: Single<&Transform, (With<Ship>, Without<Verity>)>,
+    verity: Single<&Transform, (With<Verity>, Without<Ship>)>,
+    steps: ResMut<Steps>,
+    mut commands: Commands,
+) {
+    if is_terminal(pos.translation.xy(), verity.translation.xy()) || steps.0 >= MAX_STEPS {
+        println!("episode lasted {} steps", steps.0);
+        commands.trigger(Reset);
     }
 }
 
@@ -565,7 +600,7 @@ fn setup_scene(
     mut commands: Commands,
     sprites: Res<Sprites>,
     mut _meshes: ResMut<Assets<Mesh>>,
-    mut _materials: ResMut<Assets<ColorMaterial>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
 ) {
     commands.spawn((
         Camera2d,
@@ -575,51 +610,32 @@ fn setup_scene(
         }),
     ));
 
-    commands.spawn_scene(bsn! {
-        Ship
-        Sprite {
-            image: { sprites.ship_sprite.clone() }
-        }
-        Transform::from_xyz(0.0, 0.0, SHIP_Z).with_scale(Vec3::from([0.1, 0.1, 1.0]))
-        Children [
-            Thrust
-            Mesh2d( {
-                sprites.thrust.clone()
-            })
-            Transform::from_xyz(0.0, 0.0, SHIP_Z - 1.0)
-            MeshMaterial2d<ColorMaterial>(asset_value(Color::srgb(1.0, 0.2, 0.0)))
-        ]
-    });
+    commands
+        .spawn((
+            Ship,
+            Velocity(Vec2::default()),
+            Sprite::from_image(sprites.ship_sprite.clone()),
+            Transform::from_xyz(0.0, 0.0, SHIP_Z).with_scale(Vec3::from([0.1, 0.1, 1.0])),
+        ))
+        .with_child((
+            Thrust,
+            Mesh2d(sprites.thrust.clone()),
+            Transform::from_xyz(0.0, 0.0, SHIP_Z - 1.0),
+            MeshMaterial2d(materials.add(ColorMaterial::from(Color::srgb(1.0, 0.2, 0.0)))),
+        ));
 
-    commands.spawn_scene(bsn! {
-        Sprite {
-            image: { sprites.verity.clone() },
-            custom_size: { Some(Vec2::new(30.0, 30.0)) }
-        }
-        // Mesh2d(asset_value(Circle::new(30.0 * DISPLAY_SCALE)))
-        // MeshMaterial2d<ColorMaterial>(
-        //     asset_value(Color::srgb(1.0, 1.0, 0.0))
-        // )
-        Transform::from_xyz(0.0, 0.0, VERITY_Z)
-        Verity
-    });
+    let mut verity_sprite = Sprite::from_image(sprites.verity.clone());
+    verity_sprite.custom_size = Some(Vec2::new(30.0, 30.0));
+
+    commands.spawn((
+        verity_sprite,
+        Transform::from_xyz(0.0, 0.0, VERITY_Z),
+        Verity,
+    ));
 }
 
-fn sync_visuals(
-    state: Res<SimulationState>,
-    mut ship: Single<&mut Transform, (With<Ship>, Without<Verity>, Without<Thrust>)>,
-    mut thrust: Single<&mut Transform, (With<Thrust>, Without<Ship>, Without<Verity>)>,
-    mut verity: Single<&mut Transform, (With<Verity>, Without<Ship>, Without<Thrust>)>,
-) {
-    let (ox, oy) = (X_LIMIT / 2.0, Y_LIMIT / 2.0);
-    ship.translation.x = state.0.pos.x - ox;
-    ship.translation.y = state.0.pos.y - oy;
-    ship.rotation = Quat::from_rotation_z(state.0.angle);
-
-    thrust.scale.y = state.0.thrust;
-
-    verity.translation.x = state.0.verity.x - ox;
-    verity.translation.y = state.0.verity.y - oy;
+fn update_thrust(action: Res<PendingAction>, mut thrust: Single<&mut Transform, With<Thrust>>) {
+    thrust.scale.y = (action.0[0].clamp(-1.0, 1.0) + 1.0) / 2.0;
 }
 
 #[derive(Resource)]
@@ -654,7 +670,7 @@ fn run_play(model: Actor, device: Device, player_control: bool) {
         .add_systems(Startup, (load_sprites, setup_scene).chain())
         .add_systems(FixedUpdate, choose_action.in_set(SimSet::Decide))
         .add_systems(FixedUpdate, reset_if_finished.in_set(SimSet::Judge))
-        .add_systems(Update, sync_visuals)
+        .add_systems(Update, update_thrust)
         .run();
 }
 
@@ -690,8 +706,10 @@ fn main() {
 
     let mut actor = Actor::new(&device);
     let mut critic = Critic::new(&device);
+    let mut critic2 = Critic::new(&device);
     let mut actor_opt: ModuleOptimizer = AdamWConfig::new().with_weight_decay(1e-4).init();
     let mut critic_opt: ModuleOptimizer = AdamWConfig::new().with_weight_decay(1e-4).init();
+    let mut critic2_opt: ModuleOptimizer = AdamWConfig::new().with_weight_decay(1e-4).init();
     let mut env = WorldEnv::new();
     let mut replay = VecDeque::new();
     let mut rng = rand::rng();
@@ -731,6 +749,23 @@ fn main() {
     }
     let mut target_critic = critic.clone();
 
+    if let Some(path) = positional.get(2) {
+        match critic2.clone().try_load_file(path.to_string()) {
+            Ok(loaded) => {
+                critic2 = loaded;
+                start_epsilon = 0.1;
+            }
+            Err(_) => {
+                eprintln!("critic2: could not load {path}, starting from scratch");
+                std::process::exit(69);
+            }
+        }
+    } else if actor_file_exists {
+        eprintln!("actor file but no critic2 file, exiting to avoid ruining actor");
+        std::process::exit(69);
+    }
+    let mut target_critic2 = critic2.clone();
+
     let mut recent: VecDeque<usize> = VecDeque::new();
     let mut best_reward = f32::MIN;
 
@@ -748,9 +783,12 @@ fn main() {
                 &mut actor,
                 &mut target_actor,
                 &mut critic,
+                &mut critic2,
                 &mut target_critic,
+                &mut target_critic2,
                 &mut actor_opt,
                 &mut critic_opt,
+                &mut critic2_opt,
                 &mut env,
                 &mut replay,
                 &mut rng,
@@ -778,6 +816,10 @@ fn main() {
                     .clone()
                     .save_file("./best_critic.bpk")
                     .expect("failed to save best model");
+                critic2
+                    .clone()
+                    .save_file("./best_critic2.bpk")
+                    .expect("failed to save best model");
                 println!("episode {episode:3} | GREEDY EVAL avg {reward:.3} | new best, saved");
             } else {
                 actor
@@ -787,6 +829,10 @@ fn main() {
                 critic
                     .clone()
                     .save_file("./recent_critic.bpk")
+                    .expect("failed to save recent model");
+                critic2
+                    .clone()
+                    .save_file("./recent_critic2.bpk")
                     .expect("failed to save recent model");
                 println!(
                     "episode {episode:3} | GREEDY EVAL avg {reward:.3} (best {best_reward:.3})"
@@ -836,5 +882,8 @@ fn main() {
         .expect("failed to save model");
     critic
         .save_file("./last_critic.bpk")
+        .expect("failed to save model");
+    critic2
+        .save_file("./last_critic2.bpk")
         .expect("failed to save model");
 }
