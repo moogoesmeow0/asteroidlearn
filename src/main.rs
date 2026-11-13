@@ -27,7 +27,7 @@ const DIAGONAL_DISTANCE: f32 = 640.3124237; //(square(X_LIMIT) + square(Y_LIMIT)
 const DISPLAY_SCALE: f32 = 2.0;
 
 const SHIP_Z: f32 = 5.0;
-const TARGET_Z: f32 = 1.0;
+const VERITY_Z: f32 = 1.0;
 
 // Shared sim =============================================
 
@@ -36,7 +36,7 @@ struct WorldState {
     pos: Vec2,
     velocity: Vec2,
     angle: f32,
-    target: Vec2,
+    verity: Vec2,
     thrust: f32,
     steps: usize,
 }
@@ -47,7 +47,7 @@ impl WorldState {
             pos: start_pos.into(),
             velocity: (0.0, 0.0).into(),
             angle,
-            target: initial_target.into(),
+            verity: initial_target.into(),
             thrust: 0.0,
             steps: 0,
         }
@@ -58,7 +58,7 @@ impl WorldState {
             || self.pos.x > X_LIMIT
             || self.pos.y < 0.0
             || self.pos.y > Y_LIMIT
-            || self.pos.distance(self.target) < HIT_RADIUS
+            || self.pos.distance(self.verity) < HIT_RADIUS
     }
 }
 
@@ -66,7 +66,7 @@ impl WorldState {
 struct SimulationState(WorldState);
 
 #[derive(Resource)]
-struct PendingAction([f32; 2]);
+struct PendingAction([f32; ACTIONS]);
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 enum SimSet {
@@ -76,7 +76,7 @@ enum SimSet {
 }
 
 fn advance(mut state: ResMut<SimulationState>, action: Res<PendingAction>) {
-    const GRAVITY: f32 = 0.03;
+    const GRAVITY: f32 = 0.00;
     const THRUST_MAGNITUDE: f32 = 0.1;
     const TURN_RATE: f32 = (TAU * (1.0 / 80.0)) as f32;
     const VERITY_SPEED: f32 = 1.5;
@@ -96,8 +96,8 @@ fn advance(mut state: ResMut<SimulationState>, action: Res<PendingAction>) {
     state.0.angle += TURN_RATE * turn;
     state.0.pos = state.0.pos + state.0.velocity;
 
-    state.0.target =
-        state.0.target + VERITY_SPEED * (state.0.pos - state.0.target).normalize_or_zero();
+    state.0.verity =
+        state.0.verity + VERITY_SPEED * (state.0.pos - state.0.verity).normalize_or_zero();
 
     state.0.thrust = thrust;
     state.0.steps += 1;
@@ -143,11 +143,11 @@ impl WorldEnv {
             state.velocity.y / VELOCITY_SCALE,
             state.angle.cos(),
             state.angle.sin(),
-            (state.target.x * 2.0 / X_LIMIT) - 1.0,
-            (state.target.y * 2.0 / Y_LIMIT) - 1.0,
-            (state.target.x - state.pos.x) / X_LIMIT,
-            (state.target.y - state.pos.y) / Y_LIMIT,
-            state.target.distance(state.pos) / DIAGONAL_DISTANCE,
+            (state.verity.x * 2.0 / X_LIMIT) - 1.0,
+            (state.verity.y * 2.0 / Y_LIMIT) - 1.0,
+            (state.verity.x - state.pos.x) / X_LIMIT,
+            (state.verity.y - state.pos.y) / Y_LIMIT,
+            state.verity.distance(state.pos) / DIAGONAL_DISTANCE,
         ]
     }
 }
@@ -168,17 +168,17 @@ impl Environment for WorldEnv {
         let _ = self.app.world_mut().run_schedule(FixedUpdate);
         let raw = self.app.world().resource::<SimulationState>().0;
         let done = raw.is_terminal();
-        let to_target = raw.target - raw.pos;
+        let to_verity = raw.verity - raw.pos;
         let heading = raw.angle + PI / 2.0;
-        let err = (to_target.to_angle() - heading + PI).rem_euclid(2.0 * PI) - PI;
+        let err = (to_verity.to_angle() - heading + PI).rem_euclid(2.0 * PI) - PI;
         let _angle_penalty = err.abs() / PI;
         let closing_speed =
-            Vec2::from(raw.velocity).dot(to_target.normalize_or_zero()) / VELOCITY_SCALE;
+            Vec2::from(raw.velocity).dot(to_verity.normalize_or_zero()) / VELOCITY_SCALE;
 
         let reward = if done {
             -50.0
         } else {
-            1.0 + 0.1 * (raw.pos.distance(raw.target) / DIAGONAL_DISTANCE).min(1.0)
+            1.0 + 0.1 * (raw.pos.distance(raw.verity) / DIAGONAL_DISTANCE).min(1.0)
                 - 0.05 * closing_speed.clamp(-1.0, 1.0)
         } as f64;
 
@@ -490,7 +490,7 @@ struct Thrust;
 struct _Asteroid;
 
 #[derive(Component, Clone, Default)]
-struct Target;
+struct Verity;
 
 struct Policy {
     model: Actor,
@@ -594,16 +594,16 @@ fn setup_scene(
         // MeshMaterial2d<ColorMaterial>(
         //     asset_value(Color::srgb(1.0, 1.0, 0.0))
         // )
-        Transform::from_xyz(0.0, 0.0, TARGET_Z)
-        Target
+        Transform::from_xyz(0.0, 0.0, VERITY_Z)
+        Verity
     });
 }
 
 fn sync_visuals(
     state: Res<SimulationState>,
-    mut ship: Single<&mut Transform, (With<Ship>, Without<Target>, Without<Thrust>)>,
-    mut thrust: Single<&mut Transform, (With<Thrust>, Without<Ship>, Without<Target>)>,
-    mut target: Single<&mut Transform, (With<Target>, Without<Ship>, Without<Thrust>)>,
+    mut ship: Single<&mut Transform, (With<Ship>, Without<Verity>, Without<Thrust>)>,
+    mut thrust: Single<&mut Transform, (With<Thrust>, Without<Ship>, Without<Verity>)>,
+    mut verity: Single<&mut Transform, (With<Verity>, Without<Ship>, Without<Thrust>)>,
 ) {
     let (ox, oy) = (X_LIMIT / 2.0, Y_LIMIT / 2.0);
     ship.translation.x = (state.0.pos.x - ox) * DISPLAY_SCALE;
@@ -612,8 +612,8 @@ fn sync_visuals(
 
     thrust.scale.y = state.0.thrust * DISPLAY_SCALE;
 
-    target.translation.x = (state.0.target.x - ox) * DISPLAY_SCALE;
-    target.translation.y = (state.0.target.y - oy) * DISPLAY_SCALE;
+    verity.translation.x = (state.0.verity.x - ox) * DISPLAY_SCALE;
+    verity.translation.y = (state.0.verity.y - oy) * DISPLAY_SCALE;
 }
 
 #[derive(Resource)]
