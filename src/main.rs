@@ -567,14 +567,20 @@ fn setup_scene(
     mut _meshes: ResMut<Assets<Mesh>>,
     mut _materials: ResMut<Assets<ColorMaterial>>,
 ) {
-    commands.spawn(Camera2d);
+    commands.spawn((
+        Camera2d,
+        Projection::Orthographic(OrthographicProjection {
+            scale: 1.0 / DISPLAY_SCALE,
+            ..OrthographicProjection::default_2d()
+        }),
+    ));
 
     commands.spawn_scene(bsn! {
         Ship
         Sprite {
             image: { sprites.ship_sprite.clone() }
         }
-        Transform::from_xyz(0.0, 0.0, SHIP_Z).with_scale(Vec3::from([0.1 * DISPLAY_SCALE, 0.1 * DISPLAY_SCALE, 1.0]))
+        Transform::from_xyz(0.0, 0.0, SHIP_Z).with_scale(Vec3::from([0.1, 0.1, 1.0]))
         Children [
             Thrust
             Mesh2d( {
@@ -588,7 +594,7 @@ fn setup_scene(
     commands.spawn_scene(bsn! {
         Sprite {
             image: { sprites.verity.clone() },
-            custom_size: { Some(Vec2::new(30.0 * DISPLAY_SCALE, 30.0 * DISPLAY_SCALE)) }
+            custom_size: { Some(Vec2::new(30.0, 30.0)) }
         }
         // Mesh2d(asset_value(Circle::new(30.0 * DISPLAY_SCALE)))
         // MeshMaterial2d<ColorMaterial>(
@@ -606,14 +612,14 @@ fn sync_visuals(
     mut verity: Single<&mut Transform, (With<Verity>, Without<Ship>, Without<Thrust>)>,
 ) {
     let (ox, oy) = (X_LIMIT / 2.0, Y_LIMIT / 2.0);
-    ship.translation.x = (state.0.pos.x - ox) * DISPLAY_SCALE;
-    ship.translation.y = (state.0.pos.y - oy) * DISPLAY_SCALE;
+    ship.translation.x = state.0.pos.x - ox;
+    ship.translation.y = state.0.pos.y - oy;
     ship.rotation = Quat::from_rotation_z(state.0.angle);
 
-    thrust.scale.y = state.0.thrust * DISPLAY_SCALE;
+    thrust.scale.y = state.0.thrust;
 
-    verity.translation.x = (state.0.verity.x - ox) * DISPLAY_SCALE;
-    verity.translation.y = (state.0.verity.y - oy) * DISPLAY_SCALE;
+    verity.translation.x = state.0.verity.x - ox;
+    verity.translation.y = state.0.verity.y - oy;
 }
 
 #[derive(Resource)]
