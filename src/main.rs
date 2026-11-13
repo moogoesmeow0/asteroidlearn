@@ -76,7 +76,7 @@ enum SimSet {
 }
 
 fn advance(mut state: ResMut<SimulationState>, action: Res<PendingAction>) {
-    const GRAVITY: f32 = 0.05;
+    const GRAVITY: f32 = 0.03;
     const THRUST_MAGNITUDE: f32 = 0.1;
     const TURN_RATE: f32 = (TAU * (1.0 / 80.0)) as f32;
     const VERITY_SPEED: f32 = 1.5;
@@ -500,12 +500,36 @@ struct Policy {
 fn choose_action(
     policy: NonSend<Policy>,
     state: Res<SimulationState>,
+    keyboard_input: Res<ButtonInput<KeyCode>>,
+    player_control: Res<PlayerControl>,
+    mut commands: Commands,
     mut pending: ResMut<PendingAction>,
 ) {
-    let obs = WorldEnv::observation(state.0);
-    let q = policy.model.forward(tensor_states(&[obs], &policy.device));
-    let values = q.into_data().try_to_vec::<f32>().unwrap();
-    pending.0 = [values[0], values[1]];
+    if keyboard_input.pressed(KeyCode::KeyQ) {
+        commands.write_message(AppExit::Success);
+    }
+
+    if player_control.0 {
+        pending.0 = [
+            if keyboard_input.pressed(KeyCode::ArrowUp) {
+                1.0
+            } else {
+                -1.0
+            },
+            if keyboard_input.pressed(KeyCode::ArrowRight) {
+                -1.0
+            } else if keyboard_input.pressed(KeyCode::ArrowLeft) {
+                1.0
+            } else {
+                0.0
+            },
+        ];
+    } else {
+        let obs = WorldEnv::observation(state.0);
+        let q = policy.model.forward(tensor_states(&[obs], &policy.device));
+        let values = q.into_data().try_to_vec::<f32>().unwrap();
+        pending.0 = [values[0], values[1]];
+    }
 }
 
 fn reset_if_finished(mut state: ResMut<SimulationState>) {
@@ -592,7 +616,10 @@ fn sync_visuals(
     target.translation.y = (state.0.target.y - oy) * DISPLAY_SCALE;
 }
 
-fn run_play(model: Actor, device: Device) {
+#[derive(Resource)]
+struct PlayerControl(bool);
+
+fn run_play(model: Actor, device: Device, player_control: bool) {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -607,6 +634,7 @@ fn run_play(model: Actor, device: Device) {
             ..default()
         }))
         .insert_resource(Time::<Fixed>::from_hz(60.0))
+        .insert_resource(PlayerControl(player_control))
         .insert_resource(Sprites {
             ship_sprite: Handle::default(),
             verity: Handle::default(),
@@ -638,6 +666,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // let blargs = Args::parse();
     let play = args.iter().any(|a| a == "--play");
+    let control = args.iter().any(|a| a == "--control") && play;
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
 
     if play {
@@ -649,7 +678,7 @@ fn main() {
             .try_load_file(path.clone())
             .ok()
             .unwrap_or_else(|| panic!("failed to load model from {path}"));
-        run_play(actor, device);
+        run_play(actor, device, control);
         return;
     }
 
